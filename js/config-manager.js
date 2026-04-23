@@ -171,6 +171,26 @@ class ConfigManager {
     }
 
     /**
+     * Update editable auth file fields via management API
+     * @param {string} name - Auth file name
+     * @param {Object} fields - Fields to patch
+     * @returns {Promise<Object>} Patch result
+     */
+    async updateAuthFileFields(name, fields = {}) {
+        if (!name || !name.trim()) {
+            return { success: false, error: 'Auth file name is required' };
+        }
+        if (!fields || typeof fields !== 'object') {
+            return { success: false, error: 'Fields are required' };
+        }
+        if (this.type === 'local') {
+            return this.updateLocalAuthFileFields(name, fields);
+        } else {
+            return this.updateRemoteAuthFileFields(name, fields);
+        }
+    }
+
+    /**
      * Save Gemini Web tokens
      * @param {string} secure1psid - Secure-1PSID cookie value
      * @param {string} secure1psidts - Secure-1PSIDTS cookie value
@@ -334,6 +354,31 @@ class ConfigManager {
      */
     async getLocalAuthFiles() {
         try {
+            const config = await this.getConfig();
+            const port = config.port || 8317;
+            const baseUrl = `http://127.0.0.1:${port}`;
+            const password = localStorage.getItem('local-management-key') || '';
+
+            if (password) {
+                const apiUrl = baseUrl.endsWith('/')
+                    ? `${baseUrl}v0/management/auth-files`
+                    : `${baseUrl}/v0/management/auth-files`;
+
+                const response = await fetch(apiUrl, {
+                    method: 'GET',
+                    headers: {
+                        'X-Management-Key': password,
+                        'Content-Type': 'application/json'
+                    }
+                });
+
+                if (response.ok) {
+                    const data = await response.json();
+                    return data.files || [];
+                }
+            }
+
+            // Fallback: read directly from local filesystem if management API is unavailable.
             if (window.__TAURI__?.core?.invoke) {
                 const files = await window.__TAURI__.core.invoke('read_local_auth_files');
                 return files || [];
@@ -401,6 +446,55 @@ class ConfigManager {
             return { success: false, error: 'Tauri environment required' };
         } catch (error) {
             console.error('Error deleting local auth files:', error);
+            return {
+                success: false,
+                error: error.message
+            };
+        }
+    }
+
+    /**
+     * Update local auth file fields via local management API
+     * @param {string} name - Auth file name
+     * @param {Object} fields - Fields to patch
+     * @returns {Promise<Object>} Patch result
+     */
+    async updateLocalAuthFileFields(name, fields) {
+        try {
+            const config = await this.getConfig();
+            const port = config.port || 8317;
+            const baseUrl = `http://127.0.0.1:${port}`;
+            const password = localStorage.getItem('local-management-key') || '';
+
+            if (!password) {
+                throw new Error('Missing local management key. Please restart CLIProxyAPI.');
+            }
+
+            const apiUrl = baseUrl.endsWith('/')
+                ? `${baseUrl}v0/management/auth-files/fields`
+                : `${baseUrl}/v0/management/auth-files/fields`;
+
+            const payload = Object.assign({ name }, fields);
+            const response = await fetch(apiUrl, {
+                method: 'PATCH',
+                headers: {
+                    'X-Management-Key': password,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify(payload)
+            });
+
+            if (response.ok) {
+                return { success: true };
+            }
+
+            const errorData = await response.json().catch(() => ({}));
+            return {
+                success: false,
+                error: errorData.error || `HTTP ${response.status}: ${response.statusText}`
+            };
+        } catch (error) {
+            console.error('Error updating local auth file fields:', error);
             return {
                 success: false,
                 error: error.message
@@ -870,12 +964,59 @@ class ConfigManager {
             if (response.ok) {
                 const data = await response.json();
                 return data.files || [];
+            } else if (response.status === 401) {
+                throw new Error('Authentication failed');
             } else {
                 throw new Error(`Failed to load auth files: ${response.status}`);
             }
         } catch (error) {
             console.error('Error getting remote auth files:', error);
             return [];
+        }
+    }
+
+    /**
+     * Update remote auth file fields
+     * @param {string} name - Auth file name
+     * @param {Object} fields - Fields to patch
+     * @returns {Promise<Object>} Patch result
+     */
+    async updateRemoteAuthFileFields(name, fields) {
+        try {
+            this.refreshConnection();
+            if (!this.baseUrl || !this.password) {
+                throw new Error('Missing connection information');
+            }
+
+            const apiUrl = this.baseUrl.endsWith('/')
+                ? `${this.baseUrl}v0/management/auth-files/fields`
+                : `${this.baseUrl}/v0/management/auth-files/fields`;
+
+            const payload = Object.assign({ name }, fields);
+            const response = await fetch(apiUrl, {
+                method: 'PATCH',
+                headers: {
+                    'Authorization': `Bearer ${this.password}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify(payload)
+            });
+
+            if (response.ok) {
+                return { success: true };
+            }
+
+            const errorData = await response.json().catch(() => ({}));
+            return {
+                success: false,
+                error: errorData.error || `HTTP ${response.status}: ${response.statusText}`
+            };
+        } catch (error) {
+            console.error('Error updating remote auth file fields:', error);
+            return {
+                success: false,
+                error: error.message
+            };
         }
     }
 

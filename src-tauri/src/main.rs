@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(not(target_os = "windows"))]
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "windows")]
@@ -163,6 +165,113 @@ fn ensure_config(version_path: &Path) -> Result<(), AppError> {
         fs::copy(example, &config)?;
     }
     Ok(())
+}
+
+fn cliproxyapi_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "cli-proxy-api.exe"
+    } else {
+        "cli-proxy-api"
+    }
+}
+
+fn bundled_cliproxyapi_candidates(window: &tauri::Window) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let binary = cliproxyapi_binary_name();
+
+    if let Ok(resource_dir) = window.app_handle().path().resource_dir() {
+        candidates.push(resource_dir.join("cliproxyapi").join(binary));
+        candidates.push(resource_dir.join(binary));
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("cliproxyapi").join(binary));
+            candidates.push(parent.join("resources").join("cliproxyapi").join(binary));
+            candidates.push(parent.join(binary));
+        }
+    }
+
+    candidates
+}
+
+fn find_bundled_cliproxyapi(window: &tauri::Window) -> Option<PathBuf> {
+    bundled_cliproxyapi_candidates(window)
+        .into_iter()
+        .find(|path| path.exists() && path.is_file())
+}
+
+fn read_bundled_version(exec_path: &Path) -> String {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(parent) = exec_path.parent() {
+        candidates.push(parent.join("cliproxyapi.version"));
+        candidates.push(parent.join("cli-proxy-api.version"));
+        candidates.push(parent.join("version.txt"));
+    }
+
+    for file in candidates {
+        if let Ok(raw) = fs::read_to_string(&file) {
+            let value = raw.trim();
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+
+    "bundled".to_string()
+}
+
+fn find_bundled_config_example(exec_path: &Path) -> Option<PathBuf> {
+    let parent = exec_path.parent()?;
+    let candidate = parent.join("config.example.yaml");
+    if candidate.exists() && candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn install_bundled_cliproxyapi_if_needed(window: &tauri::Window) -> Result<Option<(String, PathBuf)>, AppError> {
+    let bundled_exec = match find_bundled_cliproxyapi(window) {
+        Some(path) => path,
+        None => return Ok(None),
+    };
+
+    let bundled_version = read_bundled_version(&bundled_exec);
+    let app_root = app_dir()?;
+    fs::create_dir_all(&app_root)?;
+
+    if let Some((current_version, current_path)) = current_local_info()? {
+        if current_version == bundled_version && find_executable(&current_path).is_some() {
+            ensure_config(&current_path)?;
+            return Ok(Some((current_version, current_path)));
+        }
+    }
+
+    let target_dir = app_root.join(&bundled_version);
+    fs::create_dir_all(&target_dir)?;
+    let target_exec = target_dir.join(cliproxyapi_binary_name());
+
+    fs::copy(&bundled_exec, &target_exec)?;
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(&target_exec)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&target_exec, perms)?;
+    }
+
+    if let Some(example_src) = find_bundled_config_example(&bundled_exec) {
+        let example_dst = target_dir.join("config.example.yaml");
+        if !example_dst.exists() {
+            let _ = fs::copy(example_src, example_dst);
+        }
+    }
+
+    fs::write(app_root.join("version.txt"), &bundled_version)?;
+    ensure_config(&target_dir)?;
+
+    Ok(Some((bundled_version, target_dir)))
 }
 
 fn parse_proxy(proxy_url: &str, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
@@ -379,35 +488,44 @@ async fn check_version_and_download(
     let dir = app_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
-    let local = current_local_info().map_err(|e| e.to_string())?;
+    let mut local = current_local_info().map_err(|e| e.to_string())?;
+    if local.is_none() {
+        if let Some(installed) = install_bundled_cliproxyapi_if_needed(&window).map_err(|e| e.to_string())? {
+            local = Some(installed);
+        }
+    }
+
     window
         .emit("download-status", json!({"status": "checking"}))
         .ok();
-    let release = fetch_latest_release(proxy.clone())
-        .await
-        .map_err(|e| e.to_string())?;
-    let latest = release.tag_name.trim_start_matches('v').to_string();
+
+    let release = fetch_latest_release(proxy.clone()).await;
+    let latest = release
+        .as_ref()
+        .ok()
+        .map(|r| r.tag_name.trim_start_matches('v').to_string());
 
     if let Some((ver, path)) = local {
-        let cmp = compare_versions(&ver, &latest);
         ensure_config(&path).map_err(|e| e.to_string())?;
-        if cmp >= 0 {
-            window
-                .emit(
-                    "download-status",
-                    json!({"status": "latest", "version": ver}),
-                )
-                .ok();
-            return Ok(json!(OpResult {
-                success: true,
-                error: None,
-                path: Some(path.to_string_lossy().to_string()),
-                version: Some(ver),
-                needsUpdate: Some(false),
-                isLatest: Some(true),
-                latestVersion: None
-            }));
-        } else {
+        if let Some(latest) = latest {
+            let cmp = compare_versions(&ver, &latest);
+            if cmp >= 0 {
+                window
+                    .emit(
+                        "download-status",
+                        json!({"status": "latest", "version": ver}),
+                    )
+                    .ok();
+                return Ok(json!(OpResult {
+                    success: true,
+                    error: None,
+                    path: Some(path.to_string_lossy().to_string()),
+                    version: Some(ver),
+                    needsUpdate: Some(false),
+                    isLatest: Some(true),
+                    latestVersion: None
+                }));
+            }
             window
                 .emit(
                     "download-status",
@@ -424,17 +542,52 @@ async fn check_version_and_download(
                 latestVersion: Some(latest)
             }));
         }
+
+        // Release check failed but local/bundled runtime is available.
+        window
+            .emit(
+                "download-status",
+                json!({"status": "latest", "version": ver}),
+            )
+            .ok();
+        return Ok(json!(OpResult {
+            success: true,
+            error: None,
+            path: Some(path.to_string_lossy().to_string()),
+            version: Some(ver),
+            needsUpdate: Some(false),
+            isLatest: Some(true),
+            latestVersion: None
+        }));
     }
-    // No local found
-    Ok(json!(OpResult {
-        success: true,
-        error: None,
-        path: None,
-        version: None,
-        needsUpdate: Some(true),
-        isLatest: Some(false),
-        latestVersion: Some(latest)
-    }))
+
+    match release {
+        Ok(release) => {
+            let latest = release.tag_name.trim_start_matches('v').to_string();
+            // No local found
+            Ok(json!(OpResult {
+                success: true,
+                error: None,
+                path: None,
+                version: None,
+                needsUpdate: Some(true),
+                isLatest: Some(false),
+                latestVersion: Some(latest)
+            }))
+        }
+        Err(err) => {
+            // No local/bundled runtime and remote release check failed.
+            Ok(json!(OpResult {
+                success: false,
+                error: Some(err.to_string()),
+                path: None,
+                version: None,
+                needsUpdate: Some(false),
+                isLatest: Some(false),
+                latestVersion: None
+            }))
+        }
+    }
 }
 
 #[derive(Deserialize)]

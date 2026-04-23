@@ -455,6 +455,30 @@ body {
     flex: 1;
 }
 
+.auth-file-actions {
+    display: flex;
+    align-items: center;
+    margin-left: 12px;
+}
+
+.auth-file-manage-btn {
+    background: #ffffff;
+    color: #374151;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.auth-file-manage-btn:hover {
+    border-color: #2563eb;
+    color: #1d4ed8;
+    background: #eff6ff;
+}
+
 .auth-file-name {
     font-size: 14px;
     font-weight: 500;
@@ -479,6 +503,38 @@ body {
     border-radius: 4px;
     font-size: 10px;
     font-weight: 500;
+}
+
+.auth-file-traffic {
+    margin-top: 6px;
+    font-size: 11px;
+    color: #4b5563;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.auth-file-traffic.threshold-reached {
+    color: #b91c1c;
+}
+
+.auth-file-threshold-status {
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+}
+
+.auth-file-threshold-status.reached {
+    background: #fee2e2;
+    color: #b91c1c;
+}
+
+.threshold-help-text {
+    font-size: 12px;
+    color: #4b5563;
+    margin-bottom: 12px;
 }
 
 .empty-state {

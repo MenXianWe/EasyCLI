@@ -48,6 +48,9 @@
       "nsis",
       "deb"
     ],
+    "resources": [
+      "resources/cliproxyapi/*"
+    ],
     "icon": [
       "icons/icon.png",
       "../images/icon.icns",

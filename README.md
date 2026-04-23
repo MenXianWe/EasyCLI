@@ -9,13 +9,14 @@ Upstream project: https://github.com/router-for-me/CLIProxyAPI
 ## Features
 - Local and Remote modes with quick switching.
 - Auto-detect, download, and extract the latest CLIProxyAPI release per OS/arch.
+- Prefer bundled CLIProxyAPI runtime when packaged resources are available; fallback to local runtime when release check is unavailable.
 - Version tracking under `~/cliproxyapi` and automatic config bootstrap.
 - Secure remote management via password (secret key).
 - System tray: Open Settings and Quit; closing the window hides to tray when the local process is running.
 - Settings UI:
   - Basic: debug, port (Local), proxy URL, request logs, request retry, remote management options.
   - Access Token: manage general API access tokens.
-  - Authentication Files: list/upload/download/delete JSON auth files (honors `auth-dir` with `~` and relative paths).
+  - Authentication Files: list/upload/download/delete JSON auth files (honors `auth-dir` with `~` and relative paths), plus per-auth token usage and token-threshold management.
   - Third Party API Keys: Gemini, Codex, Claude Code.
   - OpenAI Compatibility: providers with base URLs, API keys, and optional model aliases.
 - Built-in local callback server for provider auth flows (Gemini, Claude, Codex) with automatic redirection for Local/Remote modes.
@@ -36,6 +37,7 @@ Upstream project: https://github.com/router-for-me/CLIProxyAPI
   - Windows arm64: `CLIProxyAPI_<ver>_windows_arm64.zip`
 - Extracts to `~/cliproxyapi/<version>/`, writes `~/cliproxyapi/version.txt`, and ensures `config.yaml` (copied from `config.example.yaml` if present).
 - Optional proxy for GitHub downloads: supports `http://`, `https://`, `socks5://` (with or without auth).
+- If release lookup is unavailable but local/bundled runtime exists, Local mode continues with existing runtime instead of hard-failing.
 
 ### System Tray & Window Behavior
 - Tray menu: Open Settings, Quit.

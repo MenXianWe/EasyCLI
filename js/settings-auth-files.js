@@ -15,6 +15,7 @@ const downloadBtn = document.getElementById('download-btn');
 // State
 let selectedAuthFiles = new Set();
 let authFiles = [];
+const tokenThresholdModalId = 'token-threshold-modal';
 
 // Load auth files from server
 async function loadAuthFiles() {
@@ -28,6 +29,41 @@ async function loadAuthFiles() {
         showEmptyAuthFiles();
         updateActionButtons();
     }
+}
+
+function toNonNegativeInteger(value) {
+    if (value === null || value === undefined) return null;
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) return null;
+    const rounded = Math.floor(parsed);
+    if (rounded < 0) return null;
+    return rounded;
+}
+
+function formatTokenCount(value) {
+    const parsed = toNonNegativeInteger(value);
+    if (parsed === null) return '-';
+    return parsed.toLocaleString();
+}
+
+function getTokenUsageModel(file) {
+    const used = toNonNegativeInteger(file?.token_used) ?? 0;
+    const threshold = toNonNegativeInteger(file?.token_threshold);
+    const reached = !!file?.token_threshold_reached;
+    const remainingRaw = toNonNegativeInteger(file?.token_remaining);
+    const remaining = threshold === null
+        ? null
+        : (remainingRaw === null ? Math.max(threshold - used, 0) : remainingRaw);
+    return { used, threshold, remaining, reached };
+}
+
+function renderTokenUsageSummary(file) {
+    const usage = getTokenUsageModel(file);
+    const usedText = `Used ${formatTokenCount(usage.used)} tokens`;
+    if (usage.threshold === null) {
+        return `${usedText} | Threshold: Not set`;
+    }
+    return `${usedText} | Threshold: ${formatTokenCount(usage.threshold)} | Remaining: ${formatTokenCount(usage.remaining)}`;
 }
 
 // Render auth files list
@@ -45,6 +81,11 @@ function renderAuthFiles() {
 
         const fileSize = formatFileSize(file.size);
         const modTime = formatDate(file.modtime);
+        const usage = getTokenUsageModel(file);
+        const thresholdReachedClass = usage.reached ? 'threshold-reached' : '';
+        const thresholdReachedLabel = usage.reached
+            ? '<span class="auth-file-threshold-status reached">Reached</span>'
+            : '';
 
         fileItem.innerHTML = `
             <div class="auth-file-info">
@@ -54,8 +95,23 @@ function renderAuthFiles() {
                     <span class="auth-file-size">${fileSize}</span>
                     <span>Modified: ${modTime}</span>
                 </div>
+                <div class="auth-file-traffic ${thresholdReachedClass}">
+                    ${renderTokenUsageSummary(file)}
+                    ${thresholdReachedLabel}
+                </div>
+            </div>
+            <div class="auth-file-actions">
+                <button type="button" class="auth-file-manage-btn" data-file="${file.name}">Traffic</button>
             </div>
         `;
+
+        const manageBtn = fileItem.querySelector('.auth-file-manage-btn');
+        if (manageBtn) {
+            manageBtn.addEventListener('click', (event) => {
+                event.stopPropagation();
+                openTokenThresholdModal(file);
+            });
+        }
 
         fileItem.addEventListener('click', () => toggleAuthFileSelection(file.name, fileItem));
         authFilesList.appendChild(fileItem);
@@ -207,6 +263,122 @@ function createNewAuthFile(type) {
     } else {
         console.log(`Creating new ${typeNames[type]} auth file`);
         showSuccessMessage(`Creating new ${typeNames[type]} auth file...`);
+    }
+}
+
+function closeTokenThresholdModal() {
+    document.removeEventListener('keydown', handleTokenThresholdEscapeKey);
+    const existing = document.getElementById(tokenThresholdModalId);
+    if (existing) existing.remove();
+}
+
+function handleTokenThresholdEscapeKey(e) {
+    if (e.key === 'Escape') {
+        closeTokenThresholdModal();
+    }
+}
+
+function openTokenThresholdModal(file) {
+    closeTokenThresholdModal();
+
+    const usage = getTokenUsageModel(file);
+    const currentThreshold = usage.threshold === null ? '' : String(usage.threshold);
+
+    const modal = document.createElement('div');
+    modal.className = 'modal show';
+    modal.id = tokenThresholdModalId;
+    modal.innerHTML = `
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 class="modal-title">Traffic Management</h3>
+                <button class="modal-close" id="token-threshold-close-btn">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="codex-auth-content">
+                    <p><strong>${file.name}</strong></p>
+                    <p class="threshold-help-text">${renderTokenUsageSummary(file)}</p>
+                    <div class="form-group">
+                        <label for="token-threshold-input">Token threshold</label>
+                        <input
+                            type="number"
+                            id="token-threshold-input"
+                            class="form-input"
+                            min="1"
+                            step="1"
+                            placeholder="Leave empty to clear threshold"
+                            value="${currentThreshold}"
+                        >
+                        <small class="form-help">When usage reaches threshold, this key will be blocked automatically.</small>
+                    </div>
+                    <div class="auth-actions">
+                        <button type="button" id="token-threshold-save-btn" class="btn-primary">Save</button>
+                        <button type="button" id="token-threshold-clear-btn" class="btn-cancel">Clear Threshold</button>
+                        <button type="button" id="token-threshold-cancel-btn" class="btn-cancel">Cancel</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    document.getElementById('token-threshold-close-btn').addEventListener('click', closeTokenThresholdModal);
+    document.getElementById('token-threshold-cancel-btn').addEventListener('click', closeTokenThresholdModal);
+    document.getElementById('token-threshold-clear-btn').addEventListener('click', async () => {
+        await saveTokenThreshold(file.name, 0);
+    });
+    document.getElementById('token-threshold-save-btn').addEventListener('click', async () => {
+        const thresholdInput = document.getElementById('token-threshold-input');
+        const raw = thresholdInput ? thresholdInput.value.trim() : '';
+        if (!raw) {
+            await saveTokenThreshold(file.name, 0);
+            return;
+        }
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0 || Math.floor(parsed) !== parsed) {
+            showError('Token threshold must be a positive integer');
+            return;
+        }
+        await saveTokenThreshold(file.name, parsed);
+    });
+
+    document.addEventListener('keydown', handleTokenThresholdEscapeKey);
+    const thresholdInput = document.getElementById('token-threshold-input');
+    if (thresholdInput) thresholdInput.focus();
+}
+
+async function saveTokenThreshold(fileName, threshold) {
+    try {
+        const saveBtn = document.getElementById('token-threshold-save-btn');
+        if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.textContent = 'Saving...';
+        }
+
+        const result = await configManager.updateAuthFileFields(fileName, {
+            token_threshold: threshold
+        });
+
+        if (!result.success) {
+            showError(result.error || 'Failed to save token threshold');
+            return;
+        }
+
+        closeTokenThresholdModal();
+        if (threshold > 0) {
+            showSuccessMessage('Token threshold saved');
+        } else {
+            showSuccessMessage('Token threshold cleared');
+        }
+        await loadAuthFiles();
+    } catch (error) {
+        console.error('Error saving token threshold:', error);
+        showError('Failed to save token threshold');
+    } finally {
+        const saveBtn = document.getElementById('token-threshold-save-btn');
+        if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = 'Save';
+        }
     }
 }
 
