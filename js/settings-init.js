@@ -39,6 +39,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 // Stop keep-alive mechanism when page is unloaded
 window.addEventListener('beforeunload', () => {
+    if (typeof stopServerConnectionStatusPolling === 'function') {
+        stopServerConnectionStatusPolling();
+    }
     if (window.configManager) {
         window.configManager.stopKeepAlive().catch(error => {
             console.error('Error stopping keep-alive on page unload:', error);

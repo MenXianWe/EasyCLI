@@ -362,7 +362,7 @@ async fn fetch_latest_release(proxy_url: String) -> Result<VersionInfo, AppError
         .user_agent("EasyCLI")
         .build()?;
     let resp = client
-        .get("https://api.github.com/repos/luispater/CLIProxyAPI/releases/latest")
+        .get("https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest")
         .header("Accept", "application/vnd.github.v3+json")
         .send()
         .await?
@@ -2006,6 +2006,22 @@ fn run_keep_alive_loop(stop: Arc<AtomicBool>, port: u16, password: String) {
             }
         };
 
+        // Keep-alive is a localhost probe and must not be routed via system/global proxies.
+        // Also enforce short timeouts so a transient proxy/network stall won't block the loop
+        // long enough to trigger CLIProxyAPI self-shutdown.
+        let client = match reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()
+        {
+            Ok(client) => client,
+            Err(e) => {
+                println!("[KEEP-ALIVE] Failed to create reqwest client: {}", e);
+                return;
+            }
+        };
+
         while !stop.load(Ordering::SeqCst) {
             // Send keep-alive request
             let keep_alive_url = format!("http://127.0.0.1:{}/keep-alive", port);
@@ -2017,7 +2033,7 @@ fn run_keep_alive_loop(stop: Arc<AtomicBool>, port: u16, password: String) {
                     "[KEEP-ALIVE] Using password: {}...",
                     &password_clone[..8.min(password_clone.len())]
                 );
-                reqwest::Client::new()
+                client
                     .get(&keep_alive_url)
                     .header("Authorization", format!("Bearer {}", &password_clone))
                     .header("Content-Type", "application/json")

@@ -19,9 +19,18 @@ const resetBtn = document.getElementById('reset-btn');
 
 // Server status display
 const serverStatusText = document.getElementById('server-status-text');
+const serverConnectionText = document.getElementById('server-connection-text');
 
 // Store original config for comparison
 let originalConfig = null;
+const SERVER_CONNECTION_POLL_INTERVAL_MS = 3000;
+const SERVER_CONNECTION_TIMEOUT_MS = 2000;
+const SERVER_CONNECTION_FAILURE_THRESHOLD = 2;
+let serverConnectionPollTimer = null;
+let serverConnectionProbeInFlight = false;
+let serverConnectionConsecutiveFailures = 0;
+let serverConnectionReconnectSince = null;
+let serverConnectionCurrentState = 'checking';
 
 // Initialize debug switch from config
 async function initializeDebugSwitch() {
@@ -71,6 +80,141 @@ async function initializeRemoteManagement() {
     }
 }
 
+function formatConnectionDowntime(durationMs) {
+    const seconds = Math.max(1, Math.round(durationMs / 1000));
+    if (seconds < 60) {
+        return `${seconds}s`;
+    }
+
+    const minutes = Math.floor(seconds / 60);
+    const remainSeconds = seconds % 60;
+    return remainSeconds === 0 ? `${minutes}m` : `${minutes}m ${remainSeconds}s`;
+}
+
+function setServerConnectionIndicator(state, text) {
+    if (!serverConnectionText) {
+        return;
+    }
+
+    serverConnectionText.classList.remove('is-checking', 'is-connected', 'is-reconnecting', 'is-reconnected');
+    serverConnectionText.classList.add(`is-${state}`);
+    serverConnectionText.textContent = text;
+}
+
+function resetServerConnectionState() {
+    serverConnectionConsecutiveFailures = 0;
+    serverConnectionReconnectSince = null;
+    serverConnectionCurrentState = 'checking';
+}
+
+async function resolveHealthCheckUrl() {
+    const connectionType = localStorage.getItem('type') || 'local';
+
+    if (connectionType === 'local') {
+        let port = 8080;
+        try {
+            const localConfig = await configManager.getLocalConfig();
+            const parsedPort = Number(localConfig?.port);
+            if (Number.isFinite(parsedPort) && parsedPort > 0) {
+                port = parsedPort;
+            }
+        } catch (error) {
+            console.warn('Failed to read local port for health check, using fallback:', error);
+            const fallbackPort = Number(portInput?.value);
+            if (Number.isFinite(fallbackPort) && fallbackPort > 0) {
+                port = fallbackPort;
+            }
+        }
+        return `http://127.0.0.1:${port}/healthz`;
+    }
+
+    const storedBaseUrl = (localStorage.getItem('base-url') || configManager.baseUrl || '').trim();
+    if (!storedBaseUrl) {
+        throw new Error('Missing base URL for remote health check');
+    }
+
+    const normalizedBaseUrl = storedBaseUrl.endsWith('/')
+        ? storedBaseUrl.slice(0, -1)
+        : storedBaseUrl;
+    return `${normalizedBaseUrl}/healthz`;
+}
+
+async function probeServerHealth() {
+    const healthUrl = await resolveHealthCheckUrl();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), SERVER_CONNECTION_TIMEOUT_MS);
+
+    try {
+        const response = await fetch(`${healthUrl}?_ts=${Date.now()}`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal
+        });
+        return response.ok;
+    } finally {
+        clearTimeout(timeoutId);
+    }
+}
+
+async function pollServerConnectionStatus() {
+    if (!serverConnectionText || serverConnectionProbeInFlight) {
+        return;
+    }
+
+    serverConnectionProbeInFlight = true;
+    try {
+        const isHealthy = await probeServerHealth();
+        if (!isHealthy) {
+            throw new Error('Health check failed');
+        }
+
+        serverConnectionConsecutiveFailures = 0;
+
+        if (serverConnectionReconnectSince !== null) {
+            const downtime = formatConnectionDowntime(Date.now() - serverConnectionReconnectSince);
+            setServerConnectionIndicator('reconnected', `Reconnected (${downtime})`);
+            serverConnectionReconnectSince = null;
+            serverConnectionCurrentState = 'reconnected';
+        } else if (serverConnectionCurrentState !== 'connected') {
+            setServerConnectionIndicator('connected', 'Connection: healthy');
+            serverConnectionCurrentState = 'connected';
+        }
+    } catch (error) {
+        serverConnectionConsecutiveFailures += 1;
+
+        if (serverConnectionConsecutiveFailures >= SERVER_CONNECTION_FAILURE_THRESHOLD) {
+            if (serverConnectionReconnectSince === null) {
+                serverConnectionReconnectSince = Date.now();
+            }
+
+            const reconnectingFor = formatConnectionDowntime(Date.now() - serverConnectionReconnectSince);
+            setServerConnectionIndicator('reconnecting', `Reconnecting... ${reconnectingFor}`);
+            serverConnectionCurrentState = 'reconnecting';
+        } else if (serverConnectionCurrentState !== 'checking') {
+            setServerConnectionIndicator('checking', 'Connection: checking...');
+            serverConnectionCurrentState = 'checking';
+        }
+    } finally {
+        serverConnectionProbeInFlight = false;
+    }
+}
+
+function stopServerConnectionStatusPolling() {
+    if (serverConnectionPollTimer !== null) {
+        clearInterval(serverConnectionPollTimer);
+        serverConnectionPollTimer = null;
+    }
+    serverConnectionProbeInFlight = false;
+}
+
+function restartServerConnectionStatusPolling() {
+    stopServerConnectionStatusPolling();
+    resetServerConnectionState();
+    setServerConnectionIndicator('checking', 'Connection: checking...');
+    pollServerConnectionStatus();
+    serverConnectionPollTimer = setInterval(pollServerConnectionStatus, SERVER_CONNECTION_POLL_INTERVAL_MS);
+}
+
 // Show/hide Local mode specific fields
 function toggleLocalOnlyFields() {
     const connectionType = localStorage.getItem('type') || 'local';
@@ -94,18 +238,20 @@ function updateServerStatus() {
     const connectionType = localStorage.getItem('type') || 'local';
 
     if (connectionType === 'local') {
-        serverStatusText.innerHTML = '<span style="color: #10b981;">●</span> Local';
+        serverStatusText.innerHTML = '<span style="color: #10b981;">&#9679;</span> Local';
     } else {
         configManager.refreshConnection();
         const storedBaseUrl = localStorage.getItem('base-url');
         const baseUrl = storedBaseUrl || configManager.baseUrl;
 
         if (baseUrl) {
-            serverStatusText.innerHTML = `Remote:<br><span style="color: #10b981;">●</span> ${baseUrl}`;
+            serverStatusText.innerHTML = `Remote:<br><span style="color: #10b981;">&#9679;</span> ${baseUrl}`;
         } else {
-            serverStatusText.innerHTML = 'Remote:<br><span style="color: #10b981;">●</span> Unknown';
+            serverStatusText.innerHTML = 'Remote:<br><span style="color: #10b981;">&#9679;</span> Unknown';
         }
     }
+
+    restartServerConnectionStatusPolling();
 }
 
 window.addEventListener('storage', (event) => {
